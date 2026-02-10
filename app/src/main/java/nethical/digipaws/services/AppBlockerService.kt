@@ -31,7 +31,6 @@ class AppBlockerService : BaseBlockingService() {
         const val INTENT_ACTION_REFRESH_APP_BLOCKER_COOLDOWN = "nethical.digipaws.refresh.appblocker.cooldown"
         const val INTENT_ACTION_REFRESH_FOCUS_MODE = "nethical.digipaws.refresh.focus_mode"
         private const val CHANNEL_ID = "block_alerts"
-        // FIXED ID: Ensures only the latest notification is shown
         private const val LATEST_BLOCK_NOTIFICATION_ID = 1001
     }
 
@@ -52,13 +51,9 @@ class AppBlockerService : BaseBlockingService() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val name = "Block Alerts"
-            val descriptionText = "Notifications when a site or app is blocked"
             val importance = NotificationManager.IMPORTANCE_HIGH
-            val channel = NotificationChannel(CHANNEL_ID, name, importance).apply {
-                description = descriptionText
-            }
-            val notificationManager: NotificationManager =
-                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(CHANNEL_ID, name, importance)
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             notificationManager.createNotificationChannel(channel)
         }
     }
@@ -72,7 +67,6 @@ class AppBlockerService : BaseBlockingService() {
             .setAutoCancel(true)
 
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        // Using fixed ID here to replace previous notification
         manager.notify(LATEST_BLOCK_NOTIFICATION_ID, builder.build())
     }
 
@@ -86,9 +80,13 @@ class AppBlockerService : BaseBlockingService() {
 
     override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) {
         val packageName = event?.packageName?.toString() ?: return
+        val className = event.className?.toString() ?: ""
 
-        // --- STRICT MODE ---
-        if (packageName == "com.android.settings") {
+        // --- PART 0: SETTINGS & UNINSTALL LOCKDOWN ---
+        val isSettings = packageName == "com.android.settings"
+        val isInstaller = packageName == "com.android.packageinstaller" || packageName == "com.google.android.packageinstaller"
+
+        if (isSettings || isInstaller) {
             val batteryStatus: android.content.Intent? = applicationContext.registerReceiver(
                 null,
                 android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
@@ -96,9 +94,20 @@ class AppBlockerService : BaseBlockingService() {
             val isUsb = batteryStatus?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1) == android.os.BatteryManager.BATTERY_PLUGGED_USB
 
             if (!isUsb) {
-                showBlockNotification("Restricted Access", "Settings blocked. Connect laptop to bypass.")
-                returnToPreviousApp()
-                return
+                val rootNode = rootInActiveWindow
+                // Check if the screen mentions DigiPaws or looks like a restricted settings page
+                if (findTextInTree(rootNode, "DigiPaws") || className.contains("DeviceAdminAdd") || className.contains("AccessibilitySettings")) {
+                    showBlockNotification("Lockdown Active", "DigiPaws settings are restricted. Connect laptop to modify.")
+                    returnToPreviousApp()
+                    return
+                }
+
+                // Prevent bypassing via Time/Date changes
+                if (className.contains("DateTimeSettings") || className.contains("DateSelection")) {
+                    showBlockNotification("Lockdown Active", "Time settings are locked.")
+                    returnToPreviousApp()
+                    return
+                }
             }
         }
 
@@ -108,18 +117,15 @@ class AppBlockerService : BaseBlockingService() {
         val browsers = listOf("com.android.chrome", "com.brave.browser", "com.brave.browser_nightly", "org.mozilla.firefox")
         if (browsers.contains(packageName)) {
             val capturedUrl = findUrlInTree(rootInActiveWindow)
-
             if (capturedUrl != null) {
                 if (capturedUrl.contains("google.com/search") && !capturedUrl.contains("safe=strict")) {
                     triggerWebsiteBlockAction("SafeSearch Guardian", "Enforcing Google SafeSearch...")
                     return
                 }
-
                 if (capturedUrl.contains("search.brave.com") && !capturedUrl.contains("safesearch=strict")) {
                     triggerWebsiteBlockAction("SafeSearch Guardian", "Enforcing Brave SafeSearch...")
                     return
                 }
-
                 if (appBlocker.isWebSiteBlocked(capturedUrl)) {
                     triggerWebsiteBlockAction("Website Blocked", "Site: $capturedUrl")
                     return
@@ -130,25 +136,33 @@ class AppBlockerService : BaseBlockingService() {
         // --- PART 2: APP BLOCKING ---
         if (lastPackage != packageName) {
             lastPackage = packageName
-
             val focusModeResult = focusModeBlocker.doesAppNeedToBeBlocked(packageName)
             if (focusModeResult.isBlocked) {
                 handleFocusModeBlockerResult(focusModeResult)
                 return
             }
-
             handleAppBlockerResult(appBlocker.doesAppNeedToBeBlocked(packageName), packageName)
         }
+    }
+
+    private fun findTextInTree(node: AccessibilityNodeInfo?, targetText: String): Boolean {
+        if (node == null) return false
+        if (node.text?.toString()?.contains(targetText, ignoreCase = true) == true ||
+            node.contentDescription?.toString()?.contains(targetText, ignoreCase = true) == true) {
+            return true
+        }
+        for (i in 0 until node.childCount) {
+            if (findTextInTree(node.getChild(i), targetText)) return true
+        }
+        return false
     }
 
     private fun findUrlInTree(node: AccessibilityNodeInfo?): String? {
         if (node == null) return null
         if (!node.isVisibleToUser) return null
-
         val isUrlField = node.viewIdResourceName?.contains("url_bar") == true ||
                 node.viewIdResourceName?.contains("location_bar") == true ||
                 node.className == "android.widget.EditText"
-
         if (isUrlField) {
             val text = node.text?.toString() ?: node.contentDescription?.toString()
             if (!text.isNullOrBlank() && text.contains(".")) return text
@@ -163,14 +177,12 @@ class AppBlockerService : BaseBlockingService() {
     private fun handleAppBlockerResult(result: AppBlocker.AppBlockerResult, packageName: String) {
         if (result.cheatHoursEndTime != -1L) setUpForcedRefreshChecker(packageName, result.cheatHoursEndTime)
         if (result.cooldownEndTime != -1L) setUpForcedRefreshChecker(packageName, result.cooldownEndTime)
-
         if (!result.usageLimitReached && result.remainingUsage > 0L) {
             notificationManager.startTimer(result.remainingUsage, timerIdU = packageName)
             setUpForcedRefreshChecker(packageName, SystemClock.uptimeMillis() + result.remainingUsage)
         } else if (result.usageLimit != -1L) {
             notificationManager.stopTimer()
         }
-
         if (result.isBlocked) {
             showBlockNotification("App Blocked", "$packageName is restricted.")
             triggerAppBlockAction(packageName)
@@ -189,7 +201,6 @@ class AppBlockerService : BaseBlockingService() {
         notificationManager.stopTimer()
         showBlockNotification(title, message)
         performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-
         handler.postDelayed({
             val dialogIntent = Intent(this, WarningActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -204,7 +215,6 @@ class AppBlockerService : BaseBlockingService() {
         notificationManager.stopTimer()
         lastPackage = ""
         returnToPreviousApp()
-
         handler.postDelayed({
             val dialogIntent = Intent(this, WarningActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
