@@ -82,31 +82,32 @@ class AppBlockerService : BaseBlockingService() {
         val packageName = event?.packageName?.toString() ?: return
         val className = event.className?.toString() ?: ""
 
-        // --- PART 0: SETTINGS & UNINSTALL LOCKDOWN ---
+        // --- PART 0: INSTANT SETTINGS & UNINSTALL LOCKDOWN ---
         val isSettings = packageName == "com.android.settings"
         val isInstaller = packageName == "com.android.packageinstaller" || packageName == "com.google.android.packageinstaller"
 
         if (isSettings || isInstaller) {
-            val batteryStatus: android.content.Intent? = applicationContext.registerReceiver(
+            val batteryStatus: Intent? = applicationContext.registerReceiver(
                 null,
-                android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED)
             )
             val isUsb = batteryStatus?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1) == android.os.BatteryManager.BATTERY_PLUGGED_USB
 
             if (!isUsb) {
                 val rootNode = rootInActiveWindow
-                // Check if the screen mentions DigiPaws or looks like a restricted settings page
-                if (findTextInTree(rootNode, "DigiPaws") || className.contains("DeviceAdminAdd") || className.contains("AccessibilitySettings")) {
-                    showBlockNotification("Lockdown Active", "DigiPaws settings are restricted. Connect laptop to modify.")
-                    returnToPreviousApp()
-                    return
-                }
 
-                // Prevent bypassing via Time/Date changes
-                if (className.contains("DateTimeSettings") || className.contains("DateSelection")) {
-                    showBlockNotification("Lockdown Active", "Time settings are locked.")
-                    returnToPreviousApp()
-                    return
+                // Identify if the user is looking at DigiPaws or trying to change system time
+                val isCriticalAction = findTextInTree(rootNode, "DigiPaws") ||
+                        className.contains("DeviceAdminAdd") ||
+                        className.contains("AccessibilitySettings") ||
+                        className.contains("DateTimeSettings") ||
+                        className.contains("DateSelection")
+
+                if (isCriticalAction) {
+                    // FAST ACTION: No delay. Go Home immediately to prevent "Force Stop" clicks.
+                    performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                    showBlockNotification("Lockdown Active", "Connect laptop to modify DigiPaws settings.")
+                    return // Stop all other logic
                 }
             }
         }
