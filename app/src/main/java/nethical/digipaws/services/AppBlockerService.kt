@@ -96,7 +96,6 @@ class AppBlockerService : BaseBlockingService() {
             if (!isUsb) {
                 val rootNode = rootInActiveWindow
 
-                // Identify if the user is looking at DigiPaws or trying to change system time
                 val isCriticalAction = findTextInTree(rootNode, "DigiPaws") ||
                         className.contains("DeviceAdminAdd") ||
                         className.contains("AccessibilitySettings") ||
@@ -104,18 +103,25 @@ class AppBlockerService : BaseBlockingService() {
                         className.contains("DateSelection")
 
                 if (isCriticalAction) {
-                    // FAST ACTION: No delay. Go Home immediately to prevent "Force Stop" clicks.
                     performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                     showBlockNotification("Lockdown Active", "Connect laptop to modify DigiPaws settings.")
-                    return // Stop all other logic
+                    return
                 }
             }
         }
 
         if (packageName == this.packageName || packageName == "com.android.systemui") return
 
-        // --- PART 1: WEBSITE BLOCKING ---
-        val browsers = listOf("com.android.chrome", "com.brave.browser", "com.brave.browser_nightly", "org.mozilla.firefox")
+        // --- PART 1: WEBSITE BLOCKING (Includes Internet App) ---
+        val browsers = listOf(
+            "com.android.chrome",
+            "com.brave.browser",
+            "com.brave.browser_nightly",
+            "org.mozilla.firefox",
+            "com.heytap.browser",  // Realme Internet App
+            "com.coloros.browser"  // Oppo/Realme Backup
+        )
+
         if (browsers.contains(packageName)) {
             val capturedUrl = findUrlInTree(rootInActiveWindow)
             if (capturedUrl != null) {
@@ -160,10 +166,15 @@ class AppBlockerService : BaseBlockingService() {
 
     private fun findUrlInTree(node: AccessibilityNodeInfo?): String? {
         if (node == null) return null
+
+        // Strict Mode Check: Only look at nodes the user can actually see
         if (!node.isVisibleToUser) return null
+
         val isUrlField = node.viewIdResourceName?.contains("url_bar") == true ||
                 node.viewIdResourceName?.contains("location_bar") == true ||
+                node.viewIdResourceName?.contains("search_view") == true || // Realme Specific
                 node.className == "android.widget.EditText"
+
         if (isUrlField) {
             val text = node.text?.toString() ?: node.contentDescription?.toString()
             if (!text.isNullOrBlank() && text.contains(".")) return text
