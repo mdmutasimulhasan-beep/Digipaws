@@ -8,12 +8,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import nethical.digipaws.Constants
 import nethical.digipaws.blockers.AppBlocker
@@ -32,6 +33,9 @@ class AppBlockerService : BaseBlockingService() {
         const val INTENT_ACTION_REFRESH_FOCUS_MODE = "nethical.digipaws.refresh.focus_mode"
         private const val CHANNEL_ID = "block_alerts"
         private const val LATEST_BLOCK_NOTIFICATION_ID = 1001
+
+        // Kahf Browser Package Name
+        private const val KAHF_PACKAGE = "io.kahf.browser"
     }
 
     private var appBlockerWarning = MainActivity.WarningData()
@@ -74,37 +78,47 @@ class AppBlockerService : BaseBlockingService() {
         performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
         handler.postDelayed({
             val success = performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
-            if (!success) pressHome()
+            if (!success) performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
         }, 300)
+    }
+
+    /**
+     * Dynamically identifies if an app is a browser by checking
+     * if it is registered to handle 'https' web links.
+     */
+    private fun isAppABrowser(packageName: String): Boolean {
+        if (packageName == KAHF_PACKAGE) return false
+
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+        val resolveInfos = packageManager.queryIntentActivities(
+            intent,
+            PackageManager.MATCH_ALL
+        )
+
+        for (info in resolveInfos) {
+            if (info.activityInfo.packageName == packageName) return true
+        }
+        return false
     }
 
     override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) {
         val packageName = event?.packageName?.toString() ?: return
         val className = event.className?.toString() ?: ""
 
-        // --- PART 0: INSTANT SETTINGS & UNINSTALL LOCKDOWN ---
-        val isSettings = packageName == "com.android.settings"
-        val isInstaller = packageName == "com.android.packageinstaller" || packageName == "com.google.android.packageinstaller"
-
-        if (isSettings || isInstaller) {
-            val batteryStatus: Intent? = applicationContext.registerReceiver(
-                null,
-                IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-            )
+        // --- PART 0: LOCKDOWN (Settings, Installer, etc.) ---
+        if (packageName == "com.android.settings" || packageName.contains("packageinstaller")) {
+            val batteryStatus: Intent? = applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val isUsb = batteryStatus?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1) == android.os.BatteryManager.BATTERY_PLUGGED_USB
 
             if (!isUsb) {
                 val rootNode = rootInActiveWindow
-
                 val isCriticalAction = findTextInTree(rootNode, "DigiPaws") ||
                         className.contains("DeviceAdminAdd") ||
-                        className.contains("AccessibilitySettings") ||
-                        className.contains("DateTimeSettings") ||
-                        className.contains("DateSelection")
+                        className.contains("DateTimeSettings")
 
                 if (isCriticalAction) {
                     performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-                    showBlockNotification("Lockdown Active", "Connect laptop to modify DigiPaws settings.")
+                    showBlockNotification("Lockdown Active", "Modify settings via Laptop/USB only.")
                     return
                 }
             }
@@ -112,27 +126,23 @@ class AppBlockerService : BaseBlockingService() {
 
         if (packageName == this.packageName || packageName == "com.android.systemui") return
 
-        // --- PART 1: WEBSITE BLOCKING (Includes Internet App) ---
-        val browsers = listOf(
-            "com.android.chrome",
-            "com.brave.browser",
-            "com.brave.browser_nightly",
-            "org.mozilla.firefox",
-            "com.heytap.browser",  // Realme Internet App
-            "com.coloros.browser"  // Oppo/Realme Backup
-        )
+        // --- PART 1: BROWSER CATEGORY BLOCKING (Block all except Kahf) ---
+        if (isAppABrowser(packageName)) {
+            showBlockNotification("Strict Mode", "Browser blocked. Use Kahf Browser for safe access.")
+            performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            return
+        }
 
-        if (browsers.contains(packageName)) {
+        // --- PART 2: WEBSITE BLOCKING (Only runs inside Kahf) ---
+        if (packageName == KAHF_PACKAGE) {
             val capturedUrl = findUrlInTree(rootInActiveWindow)
             if (capturedUrl != null) {
+                // Enforce SafeSearch
                 if (capturedUrl.contains("google.com/search") && !capturedUrl.contains("safe=strict")) {
                     triggerWebsiteBlockAction("SafeSearch Guardian", "Enforcing Google SafeSearch...")
                     return
                 }
-                if (capturedUrl.contains("search.brave.com") && !capturedUrl.contains("safesearch=strict")) {
-                    triggerWebsiteBlockAction("SafeSearch Guardian", "Enforcing Brave SafeSearch...")
-                    return
-                }
+                // Custom Site Blocking
                 if (appBlocker.isWebSiteBlocked(capturedUrl)) {
                     triggerWebsiteBlockAction("Website Blocked", "Site: $capturedUrl")
                     return
@@ -140,7 +150,7 @@ class AppBlockerService : BaseBlockingService() {
             }
         }
 
-        // --- PART 2: APP BLOCKING ---
+        // --- PART 3: APP USAGE LIMITS / FOCUS MODE ---
         if (lastPackage != packageName) {
             lastPackage = packageName
             val focusModeResult = focusModeBlocker.doesAppNeedToBeBlocked(packageName)
@@ -167,12 +177,12 @@ class AppBlockerService : BaseBlockingService() {
     private fun findUrlInTree(node: AccessibilityNodeInfo?): String? {
         if (node == null) return null
 
-        // Strict Mode Check: Only look at nodes the user can actually see
+        // Strict Mode: Ignore nodes not visible to user (Fixes ghost blocks)
         if (!node.isVisibleToUser) return null
 
         val isUrlField = node.viewIdResourceName?.contains("url_bar") == true ||
-                node.viewIdResourceName?.contains("location_bar") == true ||
-                node.viewIdResourceName?.contains("search_view") == true || // Realme Specific
+                node.viewIdResourceName?.contains("location") == true ||
+                node.viewIdResourceName?.contains("address") == true ||
                 node.className == "android.widget.EditText"
 
         if (isUrlField) {
@@ -187,14 +197,6 @@ class AppBlockerService : BaseBlockingService() {
     }
 
     private fun handleAppBlockerResult(result: AppBlocker.AppBlockerResult, packageName: String) {
-        if (result.cheatHoursEndTime != -1L) setUpForcedRefreshChecker(packageName, result.cheatHoursEndTime)
-        if (result.cooldownEndTime != -1L) setUpForcedRefreshChecker(packageName, result.cooldownEndTime)
-        if (!result.usageLimitReached && result.remainingUsage > 0L) {
-            notificationManager.startTimer(result.remainingUsage, timerIdU = packageName)
-            setUpForcedRefreshChecker(packageName, SystemClock.uptimeMillis() + result.remainingUsage)
-        } else if (result.usageLimit != -1L) {
-            notificationManager.stopTimer()
-        }
         if (result.isBlocked) {
             showBlockNotification("App Blocked", "$packageName is restricted.")
             triggerAppBlockAction(packageName)
@@ -202,9 +204,8 @@ class AppBlockerService : BaseBlockingService() {
     }
 
     private fun handleFocusModeBlockerResult(result: FocusModeBlocker.FocusModeResult) {
-        if (result.isRequestingToUpdateSPData) savedPreferencesLoader.saveFocusModeData(focusModeBlocker.focusModeData)
         if (!result.isBlocked) return
-        showBlockNotification("Focus Mode", "Get back to work!")
+        showBlockNotification("Focus Mode", "Focus session active.")
         returnToPreviousApp()
         lastPackage = ""
     }
@@ -257,24 +258,8 @@ class AppBlockerService : BaseBlockingService() {
             when (intent?.action) {
                 INTENT_ACTION_REFRESH_FOCUS_MODE -> setupFocusMode()
                 INTENT_ACTION_REFRESH_APP_BLOCKER -> setupAppBlocker()
-                INTENT_ACTION_REFRESH_APP_BLOCKER_COOLDOWN -> {
-                    val interval = intent.getIntExtra("selected_time", appBlockerWarning.timeInterval)
-                    val coolPackage = intent.getStringExtra("result_id") ?: ""
-                    setUpForcedRefreshChecker(coolPackage, SystemClock.uptimeMillis() + interval)
-                }
             }
         }
-    }
-
-    private fun setUpForcedRefreshChecker(packageName: String, triggerAtUptime: Long) {
-        updateRunnable?.let { handler.removeCallbacks(it) }
-        updateRunnable = Runnable {
-            val currentApp = rootInActiveWindow?.packageName?.toString()
-            if (currentApp == packageName) {
-                handleAppBlockerResult(appBlocker.doesAppNeedToBeBlocked(packageName), packageName)
-            }
-        }
-        handler.postAtTime(updateRunnable!!, triggerAtUptime)
     }
 
     private fun setupAppBlocker() {
