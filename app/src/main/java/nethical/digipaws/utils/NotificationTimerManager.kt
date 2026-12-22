@@ -11,7 +11,9 @@ class NotificationTimerManager(private val context: Context) {
 
     companion object {
         private const val CHANNEL_ID = "TimerNotificationChannel"
-        private const val NOTIFICATION_ID = 1001
+
+        // Must differ from the block notification ID (1001) in AppBlockerService
+        private const val NOTIFICATION_ID = 1002
     }
 
     private var countDownTimer: CountDownTimer? = null
@@ -20,6 +22,7 @@ class NotificationTimerManager(private val context: Context) {
     }
 
     private var timerId = ""
+
     init {
         createNotificationChannel()
     }
@@ -44,25 +47,25 @@ class NotificationTimerManager(private val context: Context) {
         onFinishCallback: (() -> Unit)? = null,
         timerIdU: String = "focusMode"
     ) {
-        if(timerId != timerIdU) {
-            countDownTimer?.cancel()
+        if (timerId == timerIdU) return
 
-            countDownTimer = object : CountDownTimer(totalMillis, 1000) {
-                override fun onTick(millisUntilFinished: Long) {
-                    val displayMillis =
-                        if (isCountdown) millisUntilFinished else totalMillis - millisUntilFinished
-                    updateNotificationUI("Timer", displayMillis) // Use default title
-                    onTickCallback?.invoke(displayMillis)
-                }
+        countDownTimer?.cancel()
+        timerId = timerIdU
 
-                override fun onFinish() {
-                    notificationManager.cancel(NOTIFICATION_ID)
-                    onFinishCallback?.invoke()
-                    timerId = timerIdU
-                }
-            }.start()
-            timerId = timerIdU
-        }
+        countDownTimer = object : CountDownTimer(totalMillis, 1000) {
+            override fun onTick(millisUntilFinished: Long) {
+                val displayMillis =
+                    if (isCountdown) millisUntilFinished else totalMillis - millisUntilFinished
+                updateNotificationUI("Timer", displayMillis)
+                onTickCallback?.invoke(displayMillis)
+            }
+
+            override fun onFinish() {
+                notificationManager.cancel(NOTIFICATION_ID)
+                timerId = ""
+                onFinishCallback?.invoke()
+            }
+        }.start()
     }
 
     private fun updateNotificationUI(title: String, remainingMillis: Long) {
@@ -72,12 +75,12 @@ class NotificationTimerManager(private val context: Context) {
         val timeString = String.format("%02d:%02d:%02d", hours, minutes, seconds)
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle(title) // Dynamic Title (App Name)
+            .setContentTitle(title)
             .setContentText(timeString)
-            .setSmallIcon(android.R.drawable.ic_dialog_info) // Replace with your app icon
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
-            .setOnlyAlertOnce(true) // Crucial: Prevents flickering/noise on updates
+            .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
 
@@ -88,6 +91,6 @@ class NotificationTimerManager(private val context: Context) {
         countDownTimer?.cancel()
         notificationManager.cancel(NOTIFICATION_ID)
         timerId = ""
-        Log.d("notifications","cancelling notifications")
+        Log.d("notifications", "cancelling notifications")
     }
 }

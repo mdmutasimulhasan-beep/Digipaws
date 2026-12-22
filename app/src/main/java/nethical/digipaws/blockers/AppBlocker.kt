@@ -2,8 +2,10 @@ package nethical.digipaws.blockers
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import android.widget.Toast
+import nethical.digipaws.utils.SavedPreferencesLoader
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.Calendar
@@ -11,6 +13,7 @@ import java.util.Calendar
 class AppBlocker(private val context: Context) : BaseBlocker() {
 
     private val fileBlockedWebsites = HashSet<String>()
+    private var userBlockedApps: Set<String> = emptySet()
 
     // --- NIGHT LOCK CONFIG ---
     private val SLEEP_HOUR = 0 // 12:00 AM
@@ -22,30 +25,36 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         "com.sec.android.app.sbrowser"
     )
 
-    // 1. KEYWORDS
+    // 1. KEYWORDS (matched as whole words)
     private val blockedKeywords = setOf(
-        "nude", "deepfake", "sextape", "celebleak", "leaked", "fap", "hot-celebs",
+        "nude", "nudes", "leaked", "fap", "hot-celebs",
         "breast", "breastfeding", "choti", "chodon", "magi", "viral", "ojachar", "cuckold", "cuck",
-        "chodon", "choda", "choda-chodi", "chudir", "khanki", "magir",
+        "choda", "choda-chodi", "chudir", "khanki", "magir",
         "চটি", "চটিগল্প", "সেক্স", "চোদন", "চোদা", "চুদি", "খানকি", "মাগি", "বাল", "চুদিরভাই", "গুদ", "যৌন-মিলন",
         "অশ্লীল", "গোপন-ভিডিও", "ল্যাংটা", "নগ্ন", "পুটকি", "ভোদা", "গোয়া"
     )
 
-    // 2. MANUAL WEBSITES
+    // Keywords that are blocked even inside a longer word
+    private val partialKeywords = setOf("deepfake", "sextape", "celebleak")
+
+    private val keywordRegex: Regex by lazy {
+        val words = blockedKeywords.joinToString("|") { keyword ->
+            keyword.split("-").joinToString("[-+_ ]+") { Regex.escape(it) }
+        }
+        Regex("(?<![\\p{L}\\p{M}\\p{N}])(?:$words)(?![\\p{L}\\p{M}\\p{N}])")
+    }
+
+    // 2. MANUAL WEBSITES (subdomains are blocked too)
     private val manualBlockedWebsites = setOf(
-        "t.me", "telegram.org", "terabox.com", "facebook.com", "m.facebook.com",
+        "t.me", "telegram.org", "terabox.com", "facebook.com",
         "instagram.com", "tiktok.com", "twitter.com", "x.com", "netflix.com",
         "hotpic.cc", "celebmasta.com", "calebjihad.com", "mrdeepfakes.com",
         "deepfakesweb.com", "babeopedia.com", "socialgrep.com",
         "mlwbd.com", "mlwbd.info", "mlwbd.red",
         "movies4u.vip", "movies4u.com", "movies4u.co",
         "moviesflix.com", "moviesflix.in", "themoviesflix.co", "moviesflix.one",
-        "dotmovies.com", "vegamovies.com", "katmoviehd.com","youtube.com",
-        "m.youtube.com",
-        "www.youtube.com",
-        "youtu.be",
-        "googlevideo.com", // This blocks the actual video player data
-        "ytimg.com"
+        "dotmovies.com", "vegamovies.com", "katmoviehd.com",
+        "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com"
     )
 
     // 3. SPECIFIC APP BLOCKING
@@ -53,7 +62,7 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         "org.telegram.messenger", "org.thunderdog.challegram", "com.dubox.drive",
         "com.facebook.katana", "com.facebook.lite", "com.instagram.android",
         "com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.twitter.android",
-        "com.google.android.youtube", "com.netflix.mediaclient","com.piah.hotapp",
+        "com.google.android.youtube", "com.netflix.mediaclient", "com.piah.hotapp",
         "com.piah.video", "com.chaturbate.android", "com.bongacams.android", "com.onlyfans.android",
         "com.vivid.entertainment", "com.pornhub.android", "com.xvideos.android", "com.tinder",
         "com.grindrapp.android", "com.badoo.mobile", "com.xnxx.android",
@@ -65,13 +74,23 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         // --- INSTALLER SHIELD ---
         "com.google.android.packageinstaller",
         "com.android.packageinstaller",
-        "com.coloros.safecenter",   // Realme Security/Installer UI
-        "com.realme.securitycheck", // Realme specific check
-        "com.heytap.appplatform"    // Realme/Oppo app market services
+        "com.coloros.safecenter",
+        "com.realme.securitycheck",
+        "com.heytap.appplatform"
     )
 
     init {
         loadBlocklistFromFile()
+        refreshUserBlockedApps()
+    }
+
+    fun refreshUserBlockedApps() {
+        userBlockedApps = try {
+            SavedPreferencesLoader(context).loadBlockedApps().keys.toSet()
+        } catch (e: Exception) {
+            Log.e("DigiPaws", "Error loading blocked apps: ${e.message}")
+            emptySet()
+        }
     }
 
     private fun isNightLockActive(): Boolean {
@@ -89,15 +108,14 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         val fileNames = listOf("porn_sites.txt", "porn_hosts.txt")
         fileNames.forEach { fileName ->
             try {
-                val inputStream = context.assets.open(fileName)
-                val reader = BufferedReader(InputStreamReader(inputStream))
+                val reader = BufferedReader(InputStreamReader(context.assets.open(fileName)))
                 reader.useLines { lines ->
                     lines.forEach { line ->
                         val trimmedLine = line.trim()
                         if (trimmedLine.isNotEmpty() && !trimmedLine.startsWith("#")) {
                             val parts = trimmedLine.split(Regex("\\s+"))
                             val domain = if (parts.size >= 2) parts[1] else parts[0]
-                            val cleanDomain = domain.lowercase().trim()
+                            val cleanDomain = domain.lowercase().removePrefix("www.")
                             if (cleanDomain != "localhost" && cleanDomain != "0.0.0.0" && cleanDomain != "127.0.0.1") {
                                 fileBlockedWebsites.add(cleanDomain)
                             }
@@ -110,6 +128,14 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         }
     }
 
+    private fun getHost(url: String): String {
+        return url.removePrefix("https://").removePrefix("http://")
+            .substringBefore("/").substringBefore("?")
+            .substringBefore("#").substringBefore(":")
+            .removePrefix("www.")
+            .trimEnd('.')
+    }
+
     // --- WEBSITE CHECK LOGIC ---
     fun isWebSiteBlocked(urlText: String?): Boolean {
         if (isNightLockActive()) {
@@ -120,14 +146,17 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         if (urlText.isNullOrBlank()) return false
         val cleanUrl = urlText.lowercase().trim()
 
-        if (blockedKeywords.any { cleanUrl.contains(it) }) return true
-        if (manualBlockedWebsites.any { cleanUrl.contains(it) }) return true
+        val decodedUrl = Uri.decode(cleanUrl)
+        if (keywordRegex.containsMatchIn(decodedUrl)) return true
+        if (partialKeywords.any { decodedUrl.contains(it) }) return true
 
-        val domainOnly = cleanUrl
-            .replace("https://", "").replace("http://", "")
-            .replace("www.", "").split("/")[0]
-
-        return fileBlockedWebsites.contains(domainOnly)
+        // Check the host and its parent domains: a.b.com, then b.com
+        var domain = getHost(cleanUrl)
+        while (domain.contains(".")) {
+            if (domain in manualBlockedWebsites || domain in fileBlockedWebsites) return true
+            domain = domain.substringAfter(".")
+        }
+        return false
     }
 
     // --- APP CHECK LOGIC ---
@@ -136,7 +165,6 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         val resolveInfo = context.packageManager.resolveActivity(intent, 0)
         val currentLauncher = resolveInfo?.activityInfo?.packageName
 
-        // INJECTED: Added com.android.systemui to prevent blocking the Recents/Switching screen
         if (packageName == "com.android.settings" ||
             packageName == "com.android.systemui" ||
             packageName == currentLauncher ||
@@ -144,20 +172,20 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
             return AppBlockerResult(isBlocked = false)
         }
 
-        // 1. SMART CATCH FOR INSTALLERS
+        // 1. INSTALLERS
         if (packageName.contains("packageinstaller") || packageName.contains("securitycheck")) {
             showBlockToast("🚫 Side-loading is disabled.")
             return AppBlockerResult(isBlocked = true)
         }
 
         // 2. NIGHT LOCK (Browsers only)
-        if (isNightLockActive() && browserPackages.contains(packageName)) {
+        if (isNightLockActive() && packageName in browserPackages) {
             showBlockToast("🌙 Night Lock: Browser is sleeping!")
             return AppBlockerResult(isBlocked = true)
         }
 
-        // 3. PERMANENT APP BLOCKS
-        if (hardcodedBlockedApps.contains(packageName)) {
+        // 3. PERMANENT AND USER-SELECTED APP BLOCKS
+        if (packageName in hardcodedBlockedApps || packageName in userBlockedApps) {
             return AppBlockerResult(isBlocked = true)
         }
 
@@ -173,4 +201,3 @@ class AppBlocker(private val context: Context) : BaseBlocker() {
         val usageLimit: Long = 0L
     )
 }
-
